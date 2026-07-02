@@ -1,0 +1,150 @@
+
+import streamlit as st
+import pandas as pd
+import zipfile
+import xml.etree.ElementTree as ET
+
+st.set_page_config(page_title="CSX Tonnage Calculator", layout="wide")
+
+@st.cache_data
+def load_workbook_data(uploaded_file):
+    zf = zipfile.ZipFile(uploaded_file)
+
+    sst = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+    strings = []
+    for si in sst:
+        txt = "".join(t.text or "" for t in si.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t"))
+        strings.append(txt)
+
+    def sheet_rows(sheet_file):
+        ns = {"a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        root = ET.fromstring(zf.read(sheet_file))
+        rows = []
+
+        for row in root.findall(".//a:sheetData/a:row", ns):
+            values = {}
+            for c in row.findall("a:c", ns):
+                ref = c.attrib["r"]
+                col = "".join(ch for ch in ref if ch.isalpha())
+                cell_type = c.attrib.get("t")
+                v = c.find("a:v", ns)
+
+                value = None if v is None else v.text
+                if cell_type == "s" and value is not None:
+                    value = strings[int(value)]
+
+                values[col] = value
+            rows.append(values)
+        return rows
+
+    tonnage_rows = sheet_rows("xl/worksheets/sheet1.xml")
+    route_rows = sheet_rows("xl/worksheets/sheet2.xml")
+
+    tonnage_df = pd.DataFrame(tonnage_rows[1:])
+    tonnage_df.columns = tonnage_rows[0].values()
+
+    route_df = pd.DataFrame(route_rows[1:])
+    route_df.columns = route_rows[0].values()
+
+    return tonnage_df.fillna(""), route_df.fillna("")
+
+
+st.title("🚂 CSX Tonnage Calculator")
+
+uploaded = st.file_uploader(
+    "Upload the Tonnage Excel workbook",
+    type=["xlsx"]
+)
+
+if uploaded:
+    tonnage_df, route_df = load_workbook_data(uploaded)
+
+    st.success("Workbook loaded.")
+
+    profiles = sorted(route_df["Profile"].dropna().unique())
+    profile = st.selectbox("Select Territory", profiles)
+
+    st.subheader("Locomotive Consist")
+
+    loco_cols = [c for c in tonnage_df.columns if c not in ["Key", "From ", "To"]]
+
+    consist = {}
+    cols = st.columns(3)
+
+    for i, loco in enumerate(loco_cols):
+        with cols[i % 3]:
+            consist[loco] = st.number_input(
+                loco,
+                min_value=0,
+                step=1,
+                value=0
+            )
+
+    train_tonnage = st.number_input(
+        "Train Tonnage",
+        min_value=0,
+        step=100,
+        value=0
+    )
+
+    if st.button("Calculate"):
+        profile_rows = route_df[route_df["Profile"] == profile]
+
+        results = []
+
+        for _, route in profile_rows.iterrows():
+            from_pt = str(route["From"]).upper().replace(" ", "")
+            to_pt = str(route["To"]).upper().replace(" ", "")
+
+            match = tonnage_df[
+                tonnage_df["Key"].astype(str).str.upper().str.contains(
+                    from_pt.split("-")[0], na=False
+                )
+                &
+                tonnage_df["Key"].astype(str).str.upper().str.contains(
+                    to_pt.split("-")[0], na=False
+                )
+            ]
+
+            if match.empty:
+                continue
+
+            row = match.iloc[0]
+
+            max_tonnage = 0
+            for loco, qty in consist.items():
+                try:
+                    rating = float(row.get(loco, 0) or 0)
+                except:
+                    rating = 0
+                max_tonnage += rating * qty
+
+            helper = route["Helpers"]
+
+            status = "GO" if train_tonnage <= max_tonnage else "NO GO"
+
+            results.append({
+                "Segment": f"{route['From']} ➜ {route['To']}",
+                "Max Tonnage": int(max_tonnage),
+                "Train Tonnage": int(train_tonnage),
+                "Helpers Required": helper,
+                "Status": status
+            })
+
+        if results:
+            results_df = pd.DataFrame(results)
+
+            st.subheader("Results")
+            st.dataframe(results_df, use_container_width=True)
+
+            overall = "GO"
+            if (results_df["Status"] == "NO GO").any():
+                overall = "NO GO"
+
+            st.metric("Overall Decision", overall)
+        else:
+            st.error(
+                "No matching route segments were found. Check the workbook data."
+            )
+else:
+    st.info("Upload your Tonnage workbook to begin.")
